@@ -45,10 +45,16 @@ adr_test_result.md
 # 개인 논문 스터디용 문서 (GitHub 공유 제외)
 프로젝트 기술스택 개요 (논문 스터디용).md
 
-# 이미지
+# 이미지 (디버그 스크린샷 등은 제외)
 *.png
 *.jpg
 *.jpeg
+
+# 단, README 데모용 이미지는 추적 허용 (위 *.png 규칙의 예외)
+!assets/
+!assets/*.png
+!assets/*.jpg
+!assets/*.jpeg
 
 # 옵시디언 노트 앱 설정
 .obsidian/
