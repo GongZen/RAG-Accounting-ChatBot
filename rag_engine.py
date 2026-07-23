@@ -548,3 +548,41 @@ def get_dart_retriever(embeddings: OpenAIEmbeddings) -> BaseRetriever | None:
     )
     print("[✓] DART 하이브리드 리트리버 생성 완료")
     return _build_2stage(base, rerank_top_n=10)
+
+
+def get_facts_retriever(embeddings: OpenAIEmbeddings) -> BaseRetriever | None:
+    """정형화된 연구개발비 레코드(dart_facts) 리트리버.
+
+    extract_facts.py가 만든 표준 스키마 레코드를 검색한다. 이 레코드는 이미 검증된
+    (총액=비용화+자산화) 정확한 수치이므로, 정량 질의에서 dart_docs(비정형 청크)보다
+    앞세우면 LLM의 즉석 표 독해·단위환산 의존을 줄일 수 있다.
+
+    dart_facts는 소량(기업×연도, 최대 64건)이라 HNSW backfill 이슈가 없어
+    DynamicDartRetriever(기업명 감지·다중기업 균형검색)를 그대로 재사용한다.
+    """
+    collection = "dart_facts"
+    if not _collection_exists(collection):
+        print("[info] dart_facts 컬렉션 없음. python extract_facts.py 실행 필요")
+        return None
+
+    try:
+        docs = _load_all_docs(collection)
+    except Exception as e:
+        print(f"[!] dart_facts 로드 실패: {str(e)[:80]}")
+        return None
+
+    if not docs:
+        print("[info] dart_facts 컬렉션이 비어있음")
+        return None
+
+    from langchain_community.retrievers import BM25Retriever
+    global_bm25 = BM25Retriever.from_documents(_enrich(docs), k=10)
+    base = DynamicDartRetriever(
+        collection_name=collection,
+        embeddings=embeddings,
+        global_bm25_docs=docs,
+        global_bm25_retriever=global_bm25,
+    )
+    print(f"[✓] dart_facts 리트리버 생성 완료 ({len(docs)}건)")
+    # 소량·짧은 레코드라 리랭킹 불필요(오히려 소음). 하이브리드 결과를 그대로 쓴다.
+    return base

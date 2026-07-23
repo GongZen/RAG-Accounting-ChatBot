@@ -20,7 +20,12 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from prompts import SYSTEM_PROMPT, build_user_prompt, format_cited_docs
-from rag_engine import get_dart_retriever, get_kam_retriever, get_kifrs_retriever
+from rag_engine import (
+    get_dart_retriever,
+    get_facts_retriever,
+    get_kam_retriever,
+    get_kifrs_retriever,
+)
 
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")
@@ -82,6 +87,7 @@ def main() -> None:
     kifrs_r = get_kifrs_retriever(emb)
     kam_r = get_kam_retriever(emb)
     dart_r = get_dart_retriever(emb)
+    facts_r = get_facts_retriever(emb)  # 정형화된 연구개발비 레코드 (정량 질의 보강)
     llm = ChatOpenAI(model="gpt-4o", temperature=0)
 
     out = io.open(out_path, "w", encoding="utf-8")
@@ -101,25 +107,31 @@ def main() -> None:
         kifrs_docs = kifrs_r.invoke(q)
         kam_docs = kam_r.invoke(q)
         dart_docs = dart_r.invoke(q) if dart_r else []
+        facts_docs = facts_r.invoke(q) if facts_r else []
 
+        # 정형 레코드를 컨텍스트 최상단(S1~)에 둔다. 짧고 검증된 정확한 수치이므로
+        # LLM이 최우선 근거로 삼게 하여 정량 질의의 표 독해·환산 의존을 줄인다.
+        facts_t = trim(facts_docs, 6, 600)
         kifrs_t = trim(kifrs_docs, 4, 2000)
         dart_t = trim(dart_docs, 15, 3500)
         kam_t = trim(kam_docs, 3, 1500)
-        p1, c1 = format_cited_docs(kifrs_t, 1)
-        p2, c2 = format_cited_docs(dart_t, len(c1) + 1)
-        p3, c3 = format_cited_docs(kam_t, len(c1) + len(c2) + 1)
-        context = "\n\n".join([x for x in [p1, p2, p3] if x])
+        p0, c0 = format_cited_docs(facts_t, 1)
+        p1, c1 = format_cited_docs(kifrs_t, len(c0) + 1)
+        p2, c2 = format_cited_docs(dart_t, len(c0) + len(c1) + 1)
+        p3, c3 = format_cited_docs(kam_t, len(c0) + len(c1) + len(c2) + 1)
+        context = "\n\n".join([x for x in [p0, p1, p2, p3] if x])
         msgs = [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=build_user_prompt(q, context))]
         ans = str(llm.invoke(msgs).content)
 
         dart_companies = sorted({d.metadata.get("company", "") for d in dart_docs if d.metadata.get("company")})
+        facts_companies = sorted({d.metadata.get("company", "") for d in facts_docs if d.metadata.get("company")})
         out.write(f"## {qid} — {item['dim']}\n\n")
         out.write(f"**질문:** {q}\n\n")
         out.write(f"**루브릭:** {item['rubric']}\n\n")
-        out.write(f"**검색 통계:** DART {len(dart_docs)}건(기업: {', '.join(dart_companies) or '-'}) · KIFRS {len(kifrs_docs)}건 · KAM {len(kam_docs)}건\n\n")
+        out.write(f"**검색 통계:** 정형 {len(facts_docs)}건(기업: {', '.join(facts_companies) or '-'}) · DART {len(dart_docs)}건(기업: {', '.join(dart_companies) or '-'}) · KIFRS {len(kifrs_docs)}건 · KAM {len(kam_docs)}건\n\n")
         out.write(f"**채점:** (직접 표시) \n\n")
         out.write(f"**답변:**\n\n{ans}\n\n---\n\n")
-        print(f"[{qid}] 완료 (DART {len(dart_docs)}건: {', '.join(dart_companies) or '-'})", flush=True)
+        print(f"[{qid}] 완료 (정형 {len(facts_docs)}건 · DART {len(dart_docs)}건: {', '.join(dart_companies) or '-'})", flush=True)
 
     out.close()
     print(f"\n결과 저장: {out_path}")
