@@ -1,4 +1,4 @@
-# CLAUDE.md — RAG_Project_Hyen
+# CLAUDE.md — RAG-Accounting-ChatBot
 
 이 프로젝트에서 Claude가 항상 따라야 할 지침입니다.
 (이 파일은 Claude Code가 매 세션 자동 로드하는 특별 파일입니다. 이름을 바꾸면 자동 적용이 중단됩니다.)
