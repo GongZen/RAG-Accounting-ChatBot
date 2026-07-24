@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import pickle
+import re
 import shutil
 import time
 from pathlib import Path
@@ -600,3 +601,67 @@ def get_facts_retriever(embeddings: OpenAIEmbeddings) -> BaseRetriever | None:
     print(f"[✓] dart_facts 리트리버 생성 완료 ({len(docs)}건)")
     # 소량·짧은 레코드라 리랭킹 불필요(오히려 소음). 하이브리드 결과를 그대로 쓴다.
     return base
+
+
+def get_all_facts_docs() -> list[Document]:
+    """정형 레코드 '전량'을 반환(랭킹·집계용). 검색이 아니라 전수 정렬이 필요할 때 쓴다."""
+    if not _collection_exists("dart_facts"):
+        return []
+    try:
+        return _load_all_docs("dart_facts")
+    except Exception as e:
+        print(f"[!] dart_facts 전량 로드 실패: {str(e)[:80]}")
+        return []
+
+
+# 랭킹·분포 질의 감지어. metric과 함께 있어야 발동(2기업 비교 질의 오발동 방지).
+_RANK_TRIGGERS = ("가장 높은", "가장 낮은", "가장 큰", "가장 작은", "상위", "하위",
+                  "순위", "랭킹", "높은 순", "낮은 순", "순으로")
+_METRIC_TRIGGERS = ("자산화율", "자산화", "연구개발비")
+
+# 음수 자산화율의 '고정된 회계적 의미'(상황 무관) — LLM 판단이 아니라 코드가 주입한다.
+_NEG_RATIO_NOTE = (
+    "[해석 지침] 자산화율이 음수인 것은 개발비(무형자산)의 '당기 순변동'이 음수라는 의미다: "
+    "신규 자산화(+)보다 기존 개발비의 상각·손상(−)이 커서 무형자산이 당기 중 순감소한 것이며, "
+    "무형자산 잔액이 음(−)이라는 뜻이 아니다."
+)
+
+
+def build_ranking_context(query: str, all_facts: list[Document], top_n: int = 3) -> str | None:
+    """[결정적 랭킹] 랭킹·분포 질의면 파이썬이 dart_facts를 정렬해 '사전계산 블록'을 만든다.
+
+    LLM에 32개 정렬을 맡기지 않는다('단위 환산은 파이썬이'와 같은 원리 — 정렬·집계도 코드가).
+    원문이상(소스 오류)은 랭킹에서 제외하고 그 사실을 명시한다. 하위에 음수가 있으면
+    음수 자산화율의 고정 의미를 함께 주입한다. 랭킹 질의가 아니면 None.
+    """
+    if not (any(t in query for t in _RANK_TRIGGERS) and any(m in query for m in _METRIC_TRIGGERS)):
+        return None
+    years = sorted({d.metadata.get("year") for d in all_facts if d.metadata.get("year")}, reverse=True)
+    if not years:
+        return None
+    m = re.search(r"20\d{2}", query)
+    target = m.group(0) if (m and m.group(0) in years) else years[0]  # 질의 연도 우선, 없으면 최신
+
+    rows = [d.metadata for d in all_facts
+            if d.metadata.get("year") == target and not d.metadata.get("source_anomaly")
+            and d.metadata.get("capitalization_ratio") is not None and d.metadata.get("rd_total")]
+    if len(rows) < top_n * 2:
+        return None
+    rows.sort(key=lambda md: md["capitalization_ratio"], reverse=True)
+
+    def fmt(md: dict) -> str:
+        return (f"{md['company']} {md['capitalization_ratio'] * 100:.1f}% "
+                f"(총액 {int(md['rd_total']):,}원, 자산화 {int(md['rd_capitalized']):,}원)")
+
+    lines = [f"[정형 랭킹 — {target}년 연구개발비 자산화율 (검증 데이터, 파이썬 정렬)]", f"상위 {top_n}곳:"]
+    lines += [f"  {i + 1}) {fmt(md)}" for i, md in enumerate(rows[:top_n])]
+    lines.append(f"하위 {top_n}곳:")
+    lines += [f"  {i + 1}) {fmt(md)}" for i, md in enumerate(reversed(rows[-top_n:]))]
+
+    anomalies = sorted({d.metadata["company"] for d in all_facts
+                        if d.metadata.get("year") == target and d.metadata.get("source_anomaly")})
+    if anomalies:
+        lines.append(f"(원문이상으로 랭킹 제외: {', '.join(anomalies)})")
+    if any(md["capitalization_ratio"] < 0 for md in rows[-top_n:]):
+        lines.append(_NEG_RATIO_NOTE)
+    return "\n".join(lines)

@@ -22,6 +22,8 @@ from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from prompts import SYSTEM_PROMPT, build_user_prompt, format_cited_docs
 from rag_engine import (
+    build_ranking_context,
+    get_all_facts_docs,
     get_dart_retriever,
     get_facts_retriever,
     get_kam_retriever,
@@ -108,6 +110,8 @@ def main() -> None:
         print("[음성통제] NO_FACTS=1 — 정형 레이어(dart_facts)를 끄고 실행합니다.")
     else:
         facts_r = get_facts_retriever(emb)  # 정형화된 연구개발비 레코드 (정량 질의 보강)
+    # 랭킹·집계 질의용 전량 로드(음성통제면 빈 리스트 → 랭킹도 off)
+    all_facts = get_all_facts_docs() if facts_r else []
     llm = ChatOpenAI(model="gpt-4o", temperature=0)
 
     out = io.open(out_path, "w", encoding="utf-8")
@@ -132,9 +136,13 @@ def main() -> None:
 
         # 정형 레코드를 컨텍스트 최상단(S1~)에 둔다. 짧고 검증된 정확한 수치이므로
         # LLM이 최우선 근거로 삼게 하여 정량 질의의 표 독해·환산 의존을 줄인다.
-        # 정형 레코드는 짧고(600자 상한) 검증된 값이라 전량을 넣어도 부담이 작다.
-        # 6건으로 자르면 32개사 랭킹 질의(Q6)에서 부분집합만 보고 순위를 매기게 된다.
-        facts_t = trim(facts_docs, 40, 600)
+        # 랭킹·분포 질의면 파이썬이 사전 정렬한 블록을 S1로 주입(LLM이 32개를 정렬하지 않게).
+        # 그 외 정량 질의는 정형 레코드를 그대로 넣는다(짧고 검증된 값이라 전량도 부담 작음).
+        ranking_block = build_ranking_context(q, all_facts) if all_facts else None
+        if ranking_block:
+            facts_t = [Document(page_content=ranking_block, metadata={"source": "facts_ranking"})]
+        else:
+            facts_t = trim(facts_docs, 40, 600)
         kifrs_t = trim(kifrs_docs, 4, 2000)
         dart_t = trim(dart_docs, 15, 3500)
         kam_t = trim(kam_docs, 3, 1500)

@@ -17,7 +17,14 @@ from langchain_core.retrievers import BaseRetriever
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from prompts import SYSTEM_PROMPT, build_user_prompt, format_cited_docs
-from rag_engine import get_dart_retriever, get_kam_retriever, get_kifrs_retriever
+from rag_engine import (
+    build_ranking_context,
+    get_all_facts_docs,
+    get_dart_retriever,
+    get_facts_retriever,
+    get_kam_retriever,
+    get_kifrs_retriever,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -154,11 +161,25 @@ def load_dart(emb: OpenAIEmbeddings) -> BaseRetriever | None:
     return get_dart_retriever(emb)
 
 
+@st.cache_resource(show_spinner="정형 데이터 로딩 중...")
+def load_facts(emb: OpenAIEmbeddings) -> BaseRetriever | None:
+    """정형화된 연구개발비 레코드(dart_facts) 리트리버 — 정량 질의 보강."""
+    return get_facts_retriever(emb)
+
+
+@st.cache_resource(show_spinner=False)
+def load_all_facts() -> list[Document]:
+    """정형 레코드 전량(랭킹·집계 질의용)."""
+    return get_all_facts_docs()
+
+
 # 리트리버 로드
 embeddings = load_embeddings()
 kifrs_retriever = load_kifrs(embeddings)
 kam_retriever = load_kam(embeddings)
 dart_retriever = load_dart(embeddings)  # 매번 새로 로드
+facts_retriever = load_facts(embeddings)
+all_facts = load_all_facts()
 llm = load_llm()
 
 with st.sidebar:
@@ -176,14 +197,15 @@ if "messages" not in st.session_state:
     st.session_state["messages"] = []
 
 
-def retrieve_parallel(query: str) -> tuple[list[Document], list[Document], list[Document]]:
+def retrieve_parallel(query: str) -> tuple[list[Document], list[Document], list[Document], list[Document]]:
     # [중요] 순차 검색. chromadb 1.5.x는 단일 클라이언트의 동시(멀티스레드) 쿼리에서
     # "Nothing found on disk"(HNSW 세그먼트 레이스)를 던진다. 검색은 빠르므로 순차로 충분.
     # (2026-06-20 디버깅: 병렬 ThreadPoolExecutor → 순차로 변경)
+    facts_docs = facts_retriever.invoke(query) if facts_retriever is not None else []
     kifrs_docs = kifrs_retriever.invoke(query)
     kam_docs = kam_retriever.invoke(query)
     dart_docs = dart_retriever.invoke(query) if dart_retriever is not None else []
-    return kifrs_docs, dart_docs, kam_docs
+    return facts_docs, kifrs_docs, dart_docs, kam_docs
 
 
 def _trim_docs(docs: list[Document], max_docs: int = 3, max_chars: int = 1200) -> list[Document]:
@@ -197,23 +219,33 @@ def _trim_docs(docs: list[Document], max_docs: int = 3, max_chars: int = 1200) -
 
 
 def _build_source_context(
-    kifrs_docs: list[Document], dart_docs: list[Document], kam_docs: list[Document]
+    query: str, facts_docs: list[Document], kifrs_docs: list[Document],
+    dart_docs: list[Document], kam_docs: list[Document]
 ) -> tuple[str, list[dict[str, str]]]:
+    # 정형/랭킹을 컨텍스트 최상단(S1)에 둔다 — 짧고 검증된 정확한 수치라 최우선 근거.
+    # 랭킹·분포 질의면 파이썬이 사전 정렬한 블록을 넣어 LLM이 32개를 정렬하지 않게 한다.
+    ranking_block = build_ranking_context(query, all_facts) if all_facts else None
+    if ranking_block:
+        facts_docs = [Document(page_content=ranking_block, metadata={"source": "facts_ranking"})]
+    else:
+        facts_docs = _trim_docs(facts_docs, max_docs=40, max_chars=600)
+
     # gpt-4o의 넉넉한 컨텍스트 윈도우를 활용하여 문서 길이 및 개수 확대
     kifrs_docs = _trim_docs(kifrs_docs, max_docs=4, max_chars=2000)
     dart_docs = _trim_docs(dart_docs, max_docs=15, max_chars=3500)
     kam_docs = _trim_docs(kam_docs, max_docs=3, max_chars=1500)
 
-    p1, c1 = format_cited_docs(kifrs_docs, 1)
-    p2, c2 = format_cited_docs(dart_docs, len(c1) + 1)
-    p3, c3 = format_cited_docs(kam_docs, len(c1) + len(c2) + 1)
-    context = "\n\n".join([x for x in [p1, p2, p3] if x])
-    return context, c1 + c2 + c3
+    p0, c0 = format_cited_docs(facts_docs, 1)
+    p1, c1 = format_cited_docs(kifrs_docs, len(c0) + 1)
+    p2, c2 = format_cited_docs(dart_docs, len(c0) + len(c1) + 1)
+    p3, c3 = format_cited_docs(kam_docs, len(c0) + len(c1) + len(c2) + 1)
+    context = "\n\n".join([x for x in [p0, p1, p2, p3] if x])
+    return context, c0 + c1 + c2 + c3
 
 
 def build_answer(query: str) -> tuple[str, list[dict[str, str]], list[Document], list[Document], list[Document]]:
-    kifrs_docs, dart_docs, kam_docs = retrieve_parallel(query)
-    source_context, catalog = _build_source_context(kifrs_docs, dart_docs, kam_docs)
+    facts_docs, kifrs_docs, dart_docs, kam_docs = retrieve_parallel(query)
+    source_context, catalog = _build_source_context(query, facts_docs, kifrs_docs, dart_docs, kam_docs)
     prompt = build_user_prompt(query, source_context)
     messages = [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=prompt)]
     response = None
