@@ -292,7 +292,7 @@ def _rrf(doc_lists: list[list[Document]], k: int = 60) -> list[Document]:
     rrf_score: dict = {}
     for doc_list in doc_lists:
         for rank, doc in enumerate(doc_list):
-            content = doc.page_content
+            content = _dedup_key(doc)
             score = 1.0 / (rank + k)
             if content in rrf_score:
                 rrf_score[content]["score"] += score
@@ -351,8 +351,8 @@ def _interleave(doc_lists: list[list[Document]], limit: int) -> list[Document]:
         for dl in doc_lists:
             if rank < len(dl):
                 d = dl[rank]
-                if d.page_content not in seen:
-                    seen.add(d.page_content)
+                if _dedup_key(d) not in seen:
+                    seen.add(_dedup_key(d))
                     out.append(d)
                     if len(out) >= limit:
                         return out
@@ -367,8 +367,17 @@ def _enrich(docs: list[Document]) -> list[Document]:
         year = d.metadata.get("year", "")
         section = d.metadata.get("section", "")
         prefix = f"[{company} {year}년 {section}] " if company else ""
-        out.append(Document(page_content=prefix + (d.page_content or ""), metadata=d.metadata))
+        # 원문을 메타데이터에 남긴다. 접두사가 붙은 BM25용 사본과 벡터검색이 돌려준 원본은
+        # 본문 문자열이 달라, 이 키가 없으면 _rrf/_interleave가 둘을 '서로 다른 문서'로 보고
+        # 같은 레코드를 두 번 싣는다(정형 32칸 중 9칸이 중복으로 낭비된 실측 사례).
+        meta = {**d.metadata, "_orig": d.page_content or ""}
+        out.append(Document(page_content=prefix + (d.page_content or ""), metadata=meta))
     return out
+
+
+def _dedup_key(doc: Document) -> str:
+    """문서 동일성 키. _enrich로 접두사가 붙은 사본과 원본을 같은 문서로 취급한다."""
+    return doc.metadata.get("_orig") or doc.page_content
 
 
 class DynamicDartRetriever(BaseRetriever):
@@ -376,6 +385,7 @@ class DynamicDartRetriever(BaseRetriever):
     embeddings: Any
     global_bm25_docs: list
     global_bm25_retriever: Any
+    global_limit: int = 20  # 기업명 미감지(전역 검색) 시 반환 상한. 소량 컬렉션은 올려 쓴다.
 
     def _company_docs(self, query: str, qv: list[float], company: str, k: int) -> list[Document]:
         """단일 기업으로 필터링한 벡터+BM25 하이브리드 결과(RRF)."""
@@ -413,7 +423,7 @@ class DynamicDartRetriever(BaseRetriever):
             combined = _rrf([semantic_docs, bm25_docs])
         else:
             combined = semantic_docs
-        return combined[:20]
+        return combined[:self.global_limit]
 
 
 class SimpleHybridRetriever(BaseRetriever):
@@ -576,12 +586,16 @@ def get_facts_retriever(embeddings: OpenAIEmbeddings) -> BaseRetriever | None:
         return None
 
     from langchain_community.retrievers import BM25Retriever
-    global_bm25 = BM25Retriever.from_documents(_enrich(docs), k=10)
+    global_bm25 = BM25Retriever.from_documents(_enrich(docs), k=len(docs))
     base = DynamicDartRetriever(
         collection_name=collection,
         embeddings=embeddings,
         global_bm25_docs=docs,
         global_bm25_retriever=global_bm25,
+        # 정형 레코드는 소량·짧고 이미 검증된 값이다. 랭킹·분포 질의(기업명 미감지)에서
+        # 일부만 주면 LLM이 부분집합으로 순위를 매겨 '자신 있게 틀린' 답을 낸다.
+        # 비정형 청크와 달리 전량을 넘겨도 컨텍스트 부담이 작으므로 상한을 전체 건수로 둔다.
+        global_limit=len(docs),
     )
     print(f"[✓] dart_facts 리트리버 생성 완료 ({len(docs)}건)")
     # 소량·짧은 레코드라 리랭킹 불필요(오히려 소음). 하이브리드 결과를 그대로 쓴다.

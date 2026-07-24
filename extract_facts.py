@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -94,6 +95,14 @@ MAX_CONTEXT_CHARS = int(os.getenv("POC_MAX_CONTEXT", "25000"))
 # 등식 검증 허용오차 — 총액 대비 이 비율을 넘게 어긋나면 추출 오류로 본다.
 EQUATION_TOLERANCE = 0.02
 
+# anchor 교차검증 — CPA가 원문 대조로 검증한 기준연도(2025) 총액을 기준으로 신규 연도의
+# 자릿수를 대조한다. 등식 검증은 총액·비용이 '함께' N배 틀린 일관된 단위 오류
+# (예: 삼성바이오로직스 100× — 억원 표기인데 백만원 값을 읽음)를 못 잡는다.
+# 신규 연도 총액이 기준연도의 이 배수를 초과하거나 그 역수 미만이면 단위·추출 오류로 본다.
+# 실제 R&D는 연간 2~3배 내에서 변동하므로 5배를 '명백한 오류' 문턱으로 둔다(오탐 최소화).
+ANCHOR_YEAR = "2025"
+ANCHOR_MAX_FACTOR = 5.0
+
 # 원문 자체의 집계가 어긋나 CPA가 "소스 오류"로 확인한 건. 우리 추출값은 원문에 충실하므로
 # 등식 불일치를 '추출 오류'가 아니라 '원문이상'으로 별도 분류한다.
 # 차바이오텍 2025: 회계처리금액계(21,309,426)+보조금(0) ≠ 연구개발비용합계(22,023,856), 원문에서도 사유 불명.
@@ -150,6 +159,67 @@ def _build_manual_facts(company: str) -> RDFacts | None:
     facts.issues = _validate_facts(facts)
     return facts
 
+
+# 연도별 CPA 원문 확정값(override). MANUAL_FACTS가 '기업 전체'를 수동화하는 것과 달리,
+# 이것은 '특정 (기업,연도)'만 덮어쓴다 — 다개년 자동추출이 그 연도만 실패한 경우.
+# 자동추출값보다 우선하며, fetch·LLM 없이 CPA 확정값을 그대로 쓴다(값은 모두 원 단위).
+# 2026-07-24 다개년 확대 시, 검증 레이어(등식·앵커)가 격리 → CPA 원문 대조로 확정한 건.
+MANUAL_OVERRIDES: dict[str, dict] = {
+    # 삼성바이오: 원문은 억원 단위(1,416억·1,358억). LLM이 백만원 값을 억원으로 오독(100×).
+    # 자산화 없이 전액 판관비·제조경비 배분(2025와 동일, CMO 특성). 앵커 검증이 격리함.
+    "삼성바이오로직스_2024": {
+        "rd_total": 141_600_000_000, "rd_capitalized": 0,
+        "rd_expensed": 141_600_000_000, "rd_subsidy": 0,
+        "evidence": "CPA 원문 확정 — 억원 단위 1,416억, 자산화 없이 전액 비용",
+        "source_url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260312001119",
+    },
+    "삼성바이오로직스_2023": {
+        "rd_total": 135_800_000_000, "rd_capitalized": 0,
+        "rd_expensed": 135_800_000_000, "rd_subsidy": 0,
+        "evidence": "CPA 원문 확정 — 억원 단위 1,358억, 자산화 없이 전액 비용",
+        "source_url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260312001119",
+    },
+    # 신풍제약: 비용이 판관비+제조경비로 분산돼 자동추출이 등식 실패. 자산화 행 없음(=0).
+    # 비용=회계처리금액계(판관비+제조경비), 보조금=정부+외부. (천원 단위 원문 → 원 환산)
+    # 2025는 기존 검증본이 비용=총액이었으나, 2024·2023과 방식을 통일(회계처리금액계)해 CPA 확정.
+    "신풍제약_2025": {
+        "rd_total": 19_548_995_000, "rd_capitalized": 0,
+        "rd_expensed": 19_487_456_000, "rd_subsidy": 61_539_000,
+        "evidence": "CPA 원문 확정 — 비용=회계처리금액계(판관비18,455,823+제조경비1,031,633천), 보조금=정부+외부",
+        "source_url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260320000611",
+    },
+    "신풍제약_2024": {
+        "rd_total": 30_774_123_000, "rd_capitalized": 0,
+        "rd_expensed": 28_562_754_000, "rd_subsidy": 2_211_370_000,
+        "evidence": "CPA 원문 확정 — 비용=회계처리금액계(판관비27,418,919+제조경비1,143,835천), 보조금=정부+외부",
+        "source_url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260320000611",
+    },
+    "신풍제약_2023": {
+        "rd_total": 54_436_160_000, "rd_capitalized": 0,
+        "rd_expensed": 52_852_917_000, "rd_subsidy": 1_583_244_000,
+        "evidence": "CPA 원문 확정 — 비용=회계처리금액계(판관비51,518,866+제조경비1,334,051천), 보조금=정부+외부",
+        "source_url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20260320000611",
+    },
+}
+
+
+def _build_override_facts(company: str, year: str) -> RDFacts | None:
+    """(기업,연도)별 CPA 확정값이 있으면 그 값으로 RDFacts를 만든다. fetch·LLM 미사용."""
+    ov = MANUAL_OVERRIDES.get(f"{company}_{year}")
+    if not ov:
+        return None
+    facts = RDFacts(
+        company=company, year=year,
+        rd_total=ov["rd_total"], rd_capitalized=ov["rd_capitalized"],
+        rd_expensed=ov["rd_expensed"], rd_subsidy=ov["rd_subsidy"],
+        unit_original="원", fiscal_year=year,
+        evidence=ov["evidence"], context_mode="CPA확정값(override)", context_chars=0,
+        source_url=ov.get("source_url", ""),
+        raw_values=(ov["rd_total"], ov["rd_capitalized"], ov["rd_expensed"], ov["rd_subsidy"]),
+    )
+    facts.issues = _validate_facts(facts, anchor_total=_load_anchor_totals().get(company))
+    return facts
+
 # TPM(분당 토큰) 한도에 걸렸을 때 대기 시간. 한도는 분당 리셋되므로 60초+ 대기하면 복구된다.
 RATE_LIMIT_WAIT_SECONDS = 65
 MAX_LLM_RETRIES = 3
@@ -166,37 +236,55 @@ UNIT_MULTIPLIER: dict[str, int] = {
 
 
 class RDFactsRaw(BaseModel):
-    """LLM이 채우는 '빈 표'. 환산하지 않은 원본 숫자를 그대로 받는다.
+    """한 회계연도의 '빈 표'. 환산하지 않은 원본 숫자를 그대로 받는다.
 
-    [단위 일관성] 아래 네 금액(total/capitalized/expensed/subsidy)은 반드시 같은 단위여야
-    한다. 한 표 안에서 어떤 값은 '원', 어떤 값은 '천원'으로 섞어 읽으면 안 된다.
+    [단위·연도 일관성] 아래 네 금액(total/capitalized/expensed/subsidy)은 반드시
+    **같은 연도 열, 같은 단위**에서 읽어야 한다. 연도 열을 섞거나 단위를 섞으면 안 된다.
     """
 
+    fiscal_year: str = Field(
+        default="",
+        description="이 수치가 속한 회계연도 4자리(예: 2025). 표의 '당기/전기/전전기' 또는 "
+        "'제NN기'가 각각 어느 연도인지 매핑해 적을 것.",
+    )
     rd_total_raw: float | None = Field(
         default=None,
-        description="당기 연구개발비 총액(합계/총계 행). 정부보조금 차감 전. 표에 적힌 숫자 그대로.",
+        description="해당 연도 연구개발비 총액(합계/총계 행). 정부보조금 차감 전. 표에 적힌 숫자 그대로.",
     )
     rd_capitalized_raw: float | None = Field(
         default=None,
-        description="개발비(무형자산) 당기 순변동. 발생·상각·손상이 여러 행이면 모두 합산"
+        description="해당 연도 개발비(무형자산) 순변동. 발생·상각·손상이 여러 행이면 모두 합산"
         "(상각·손상은 음수). 표에 적힌 숫자 그대로. 괄호·△·- 는 음수. 자산화 항목이 없으면 0.",
     )
     rd_expensed_raw: float | None = Field(
         default=None,
-        description="당기 비용 처리된 연구개발비. 판매비와관리비뿐 아니라 제조경비·매출원가에 "
+        description="해당 연도 비용 처리된 연구개발비. 판매비와관리비뿐 아니라 제조경비·매출원가에 "
         "계상된 연구개발비가 별도 행으로 있으면 모두 합산할 것. 표에 적힌 숫자 그대로.",
     )
     rd_subsidy_raw: float | None = Field(
         default=None,
-        description="당기 정부보조금·국고보조금·외부보조금·외부지원금. 회계처리 내역에 "
+        description="해당 연도 정부보조금·국고보조금·외부보조금·외부지원금. 회계처리 내역에 "
         "이런 보조금 행이 여럿 있으면 **모두 합산**할 것. 없으면 0. 표에 적힌 숫자 그대로.",
     )
     unit: str = Field(
         default="",
-        description="표의 단위 표기(모든 금액 공통). '원','천원','백만원','억원' 중 하나. 확인 불가 시 빈 문자열.",
+        description="이 연도 값들의 단위 표기(네 금액 공통). '원','천원','백만원','억원' 중 하나. 확인 불가 시 빈 문자열.",
     )
-    fiscal_year: str = Field(default="", description="이 수치가 속한 회계연도(예: 2025).")
     evidence: str = Field(default="", description="근거가 된 표 이름과 행 이름을 한 줄로 간결히(100자 이내).")
+
+
+class RDFactsRawMultiYear(BaseModel):
+    """표에 병기된 모든 회계연도를 각각 한 항목으로 담는 래퍼.
+
+    제약·바이오 사업보고서의 연구개발비 표는 보통 당기·전기·전전기 3개 연도를 나란히
+    병기한다(Phase 0 탐침에서 32/32 확인). 그 연도들을 하나의 최신 보고서에서 한 번에 뽑는다.
+    """
+
+    years: list[RDFactsRaw] = Field(
+        default_factory=list,
+        description="표에 병기된 각 회계연도별 수치. 보통 당기·전기·전전기 3개 항목. "
+        "각 항목은 '한 연도의 같은 열'에서 읽은 네 값이어야 한다.",
+    )
 
 
 @dataclass
@@ -244,8 +332,8 @@ DART 사업보고서 발췌에서 연구개발비 관련 수치를 정확히 찾
 [반드시 지킬 것]
 1. 표에 적힌 숫자를 **그대로** 보고하세요. 단위 환산을 하지 마세요(환산은 시스템이 합니다).
    - 표에 "1,402,678"이라 적혀 있으면 1402678 로 보고. 1,402,678,000 으로 바꾸지 마세요.
-2. **단위 일관성**: 네 금액(총액·자산화·비용·보조금)은 모두 같은 단위의 같은 표에서 읽으세요.
-   어떤 값만 '원' 단위 큰 수로, 다른 값은 '천원' 작은 수로 섞어 읽으면 절대 안 됩니다.
+2. **단위·연도 일관성**: 한 연도 항목의 네 금액(총액·자산화·비용·보조금)은 모두 같은 단위의
+   같은 표, **같은 연도 열**에서 읽으세요. 값끼리 단위를 섞거나 연도 열을 섞으면 절대 안 됩니다.
 3. **음수 주의**: 괄호 (1,234), △1,234, -1,234 는 모두 음수입니다. 반드시 음수로 보고하세요.
 4. unit에는 표의 단위 표기를 그대로 적으세요. "(단위: 천원)" → "천원".
 5. 근거를 찾지 못하면 추측하지 말고 null로 두세요. 지어내면 안 됩니다.
@@ -286,7 +374,12 @@ USER_PROMPT_TEMPLATE = """[기업] {company}
      **여럿이라도 모두 합산**한 금액 (예: 정부보조금 51,404 + 외부보조금 10,135 = 61,539)
    - 없으면 0
 
-여러 회계연도가 병기되어 있으면 **가장 최근(당기)** 수치를 택하고, fiscal_year에 그 연도를 적으세요.
+[여러 연도 모두 추출] 연구개발비 표에는 보통 당기·전기·전전기 3개 회계연도가 나란히
+병기됩니다. 이 보고서 기준 연도는 {years_hint}입니다. **각 연도마다** 위 네 값을 읽어
+years 리스트에 한 항목씩(보통 3개) 넣으세요.
+- 한 항목의 네 값은 반드시 **같은 연도 열**에서 읽으세요. 연도 열을 섞으면 값이 오염됩니다.
+- 각 항목의 fiscal_year에 4자리 연도를 정확히 적으세요.
+- 표에 없는 연도는 넣지 마세요(지어내지 말 것).
 
 [공시 발췌]
 {context}
@@ -384,12 +477,67 @@ def _normalize_unit(raw: float | None, unit: str) -> int | None:
     return int(round(raw * multiplier))
 
 
-def _validate_facts(facts: RDFacts) -> list[str]:
+def _load_anchor_totals() -> dict[str, int]:
+    """검증된 기준연도(2025) 총액을 기업별로 읽어 anchor로 쓴다.
+
+    신규 연도(2024/2023) 추출값의 자릿수를 이 anchor와 대조해, 등식 검증이 못 잡는
+    '조용한 단위 오류'를 잡는다. PASS·원문이상 행만 신뢰(FAIL은 기준 삼지 않음).
+    """
+    anchors: dict[str, int] = {}
+    if not CSV_PATH.exists():
+        return anchors
+    with open(CSV_PATH, "r", encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            if row.get("year") == ANCHOR_YEAR and row.get("validation") in ("PASS", "원문이상"):
+                try:
+                    anchors[row["company"]] = int(row["rd_total"])
+                except (ValueError, KeyError, TypeError):
+                    pass
+    return anchors
+
+
+def _parse_units_from_context(context: str) -> list[str]:
+    """[예방 불변식] 표 캡션의 '(단위: X)' 표기를 코드가 직접 뽑는다.
+
+    단위 결정을 LLM에서 코드로 이관해 라벨 오독을 원천 차단한다('단위 환산은 파이썬이'의 확장).
+    알려진 단위만 채택. 관련 표에 단위가 하나뿐이면 그것이 곧 정답이다.
+    """
+    found = re.findall(r"단위\s*[:：]?\s*([가-힣]+)", context)
+    return [u for u in found if u in UNIT_MULTIPLIER]
+
+
+def _propose_unit_fix(
+    value_won: int, labeled_unit: str, anchor: int, tight: tuple[float, float] = (1 / 3, 3.0)
+) -> tuple[str, int] | None:
+    """[교정 후보] 앵커 대비 자릿수가 어긋난 값에 대해 '숫자는 신뢰, 단위만 교정'한 후보를 찾는다.
+
+    라벨 단위를 다른 단위로 바꿔 대입했을 때 앵커의 tight 구간(±3배)에 드는 것이 있으면
+    (교정단위, 교정값)을 반환. 자동 적용하지 않는다 — 사람이 원문 대조로 확정한다.
+    """
+    m_u = UNIT_MULTIPLIER.get(labeled_unit)
+    if not (m_u and anchor):
+        return None
+    raw = value_won / m_u
+    best: tuple[str, int, float] | None = None
+    for v_name, m_v in UNIT_MULTIPLIER.items():
+        if v_name == labeled_unit:
+            continue
+        cand = raw * m_v
+        cr = cand / anchor
+        if tight[0] <= cr <= tight[1] and (best is None or abs(cr - 1) < abs(best[2] - 1)):
+            best = (v_name, int(round(cand)), cr)
+    return (best[0], best[1]) if best else None
+
+
+def _validate_facts(facts: RDFacts, anchor_total: int | None = None) -> list[str]:
     """규칙 기반 검증. LLM 추출이 틀렸을 때 잡아내는 안전망.
 
     [등식 개정] 32개사 확대 후 CPA 원문 대조로 두 사실이 확인됐다(2026-07-23):
       ① 정부보조금이 총액의 제3구성요소다 → 등식을 '비용+자산+보조금=총액'으로 확장
       ② 개발비(무형자산)가 음수일 수 있다(상각·손상>신규자산화) → 자산화 음수 허용
+    [anchor 추가] 다개년 확대(2026-07-24) 후, 등식은 통과하나 총액·비용이 함께 N배 틀린
+      일관된 단위 오류가 발견됐다(삼성바이오로직스 100×). 검증된 기준연도 총액과
+      자릿수를 대조해 이런 조용한 오류를 격리한다.
     """
     issues: list[str] = []
 
@@ -430,6 +578,26 @@ def _validate_facts(facts: RDFacts) -> list[str]:
             pct = best * 100 / total  # type: ignore[operator]
             issues.append(f"등식 불일치: 보조금 유무 모두 불일치 (최소차 {best:,}원, {pct:.1f}%)")
 
+    # anchor 교차검증: 신규 연도 총액이 검증된 기준연도와 자릿수가 크게 다르면 단위·추출 오류.
+    # 등식이 못 보는 '일관된 단위 오류'(삼성바이오 100×)를 잡는 독립 불변식.
+    # 자릿수가 어긋나면 두 갈래로 진단한다:
+    #   ① 다른 단위로 바꾸면 앵커에 맞음 → 단위 라벨 오독(숫자는 신뢰). 교정후보 제시.
+    #   ② 어느 단위로도 안 맞음        → 과소/과대추출. 재추출·인간 필요.
+    # 어느 쪽이든 FAIL로 격리해 조용히 저장되는 것을 막는다. (기준연도·anchor 없는 기업은 skip)
+    if anchor_total and anchor_total > 0 and facts.year != ANCHOR_YEAR and facts.rd_total:
+        r = facts.rd_total / anchor_total
+        if r >= ANCHOR_MAX_FACTOR or r <= 1 / ANCHOR_MAX_FACTOR:
+            fix = _propose_unit_fix(facts.rd_total, facts.unit_original, anchor_total)
+            if fix:
+                issues.append(
+                    f"단위 오독 의심(기준연도 대비 {r:.1f}배): {facts.unit_original}→{fix[0]}, "
+                    f"교정후보 {fix[1]:,}원 — 원문확인 필요"
+                )
+            else:
+                issues.append(
+                    f"기준연도({ANCHOR_YEAR}) 대비 총액 {r:.1f}배 — 과소/과대추출 의심(원문확인 필요)"
+                )
+
     return issues
 
 
@@ -450,47 +618,102 @@ def _invoke_with_retry(llm, messages: list) -> RDFactsRaw:
     raise last_error if last_error else RuntimeError("LLM 호출 실패")
 
 
-def extract_rd_facts(company: str, report: dict[str, str], sections: list[tuple[object, str]]) -> RDFacts:
-    """공시 섹션에서 연구개발비 4개 필드를 추출해 검증까지 마친 레코드를 반환한다."""
-    context, mode = _build_context(sections)
+def _clean_year(raw_year: str, fallback: str) -> str:
+    """LLM이 보고한 fiscal_year에서 4자리 연도를 뽑는다. 없으면 fallback(보고서연도)."""
+    match = re.search(r"20\d{2}", raw_year or "")
+    return match.group(0) if match else fallback
 
-    # max_tokens 명시: 한독에서 structured output이 기본 상한(16384)까지 생성하다 파싱 실패했다.
-    # 6필드 JSON은 넉넉히 2048로 충분하며, 폭주를 조기 차단한다(2026-07-23).
-    llm = ChatOpenAI(model="gpt-4o", temperature=0, max_tokens=2048).with_structured_output(RDFactsRaw)
+
+def extract_rd_facts(company: str, report: dict[str, str], sections: list[tuple[object, str]]) -> list[RDFacts]:
+    """공시 섹션에서 연도별 연구개발비 4개 필드를 추출해 검증까지 마친 레코드 리스트를 반환한다.
+
+    표에 당기·전기·전전기가 병기되므로(Phase 0에서 32/32 확인), 최신 보고서 하나에서
+    다개년을 한 번의 LLM 호출로 뽑는다(과거 보고서 추가 fetch 불필요 → 크레딧 절감).
+    연도별로 파이썬이 단위 환산·등식 검증하며, 연도가 키(company_year)가 된다.
+    """
+    context, mode = _build_context(sections)
+    report_year = report.get("report_year", "")
+
+    # [예방] 관련 표의 단위를 코드가 파싱. 단위가 하나뿐이면 LLM 라벨을 이 값으로 덮어쓴다
+    # (단위 결정을 LLM에서 코드로 이관 → 라벨 오독 원천 차단). 여럿이면 LLM값 유지 + 앵커로 검증.
+    ctx_units = set(_parse_units_from_context(context))
+    forced_unit = next(iter(ctx_units)) if len(ctx_units) == 1 else None
+    if forced_unit:
+        print(f"  [예방] 표 단위 '{forced_unit}' 단일 검출 → LLM 단위 라벨 대신 사용")
+
+    try:
+        ry = int(report_year)
+        years_hint = f"{ry}·{ry - 1}·{ry - 2}"
+    except ValueError:
+        years_hint = "당기·전기·전전기"
+
+    # max_tokens: 단일연도 6필드엔 2048이면 됐으나, 다개년(3년×7필드)은 여유가 필요하다.
+    # 4096으로 두어 3개년 JSON을 담되 폭주는 여전히 차단한다.
+    llm = ChatOpenAI(model="gpt-4o", temperature=0, max_tokens=4096).with_structured_output(RDFactsRawMultiYear)
     prompt = USER_PROMPT_TEMPLATE.format(
         company=company,
         report_nm=report.get("report_nm", ""),
+        years_hint=years_hint,
         context=context,
     )
     raw = _invoke_with_retry(llm, [SystemMessage(content=SYSTEM_PROMPT), HumanMessage(content=prompt)])
 
-    facts = RDFacts(
-        company=company,
-        year=report.get("report_year", ""),
-        rd_total=_normalize_unit(raw.rd_total_raw, raw.unit),
-        rd_capitalized=_normalize_unit(raw.rd_capitalized_raw, raw.unit),
-        rd_expensed=_normalize_unit(raw.rd_expensed_raw, raw.unit),
-        rd_subsidy=_normalize_unit(raw.rd_subsidy_raw, raw.unit),
-        unit_original=raw.unit,
-        fiscal_year=raw.fiscal_year,
-        evidence=raw.evidence,
-        context_mode=mode,
-        context_chars=len(context),
-        rcp_no=report.get("rcp_no", ""),
-        source_url=f"{DART_VIEWER_BASE}/dsaf001/main.do?rcpNo={report.get('rcp_no', '')}",
-        raw_values=(raw.rd_total_raw, raw.rd_capitalized_raw, raw.rd_expensed_raw, raw.rd_subsidy_raw),
-    )
-    facts.issues = _validate_facts(facts)
+    anchor_total = _load_anchor_totals().get(company)  # 검증된 2025 총액(있으면)
 
-    # 원문 자체가 어긋난 것으로 CPA가 확인한 건은 '원문이상'으로 분류한다.
-    # 등식 불일치가 유일한 문제라면, 추출은 정확하므로 issues를 걷어내고 사유를 기록한다.
-    anomaly_key = f"{facts.company}_{facts.year}"
-    if anomaly_key in KNOWN_SOURCE_ANOMALIES and facts.issues:
-        only_equation_issue = all("등식 불일치" in issue for issue in facts.issues)
-        if only_equation_issue:
-            facts.source_anomaly = KNOWN_SOURCE_ANOMALIES[anomaly_key]
-            facts.issues = []
-    return facts
+    results: list[RDFacts] = []
+    seen_years: set[str] = set()
+    for entry in raw.years:
+        year = _clean_year(entry.fiscal_year, report_year)
+        if not year or year in seen_years:
+            continue  # 연도 미상·중복 항목은 버린다(지어낸 값 유입 방지)
+        seen_years.add(year)
+
+        # CPA 확정값(override)이 있으면 자동추출을 건너뛰고 그 값을 쓴다.
+        override = _build_override_facts(company, year)
+        if override is not None:
+            print(f"  [override] {company} {year}: CPA 확정값 사용")
+            results.append(override)
+            continue
+
+        unit = forced_unit or entry.unit  # 예방: 코드가 파싱한 단일 단위 우선
+        facts = RDFacts(
+            company=company,
+            year=year,
+            rd_total=_normalize_unit(entry.rd_total_raw, unit),
+            rd_capitalized=_normalize_unit(entry.rd_capitalized_raw, unit),
+            rd_expensed=_normalize_unit(entry.rd_expensed_raw, unit),
+            rd_subsidy=_normalize_unit(entry.rd_subsidy_raw, unit),
+            unit_original=unit,
+            fiscal_year=year,
+            evidence=entry.evidence,
+            context_mode=mode,
+            context_chars=len(context),
+            rcp_no=report.get("rcp_no", ""),
+            source_url=f"{DART_VIEWER_BASE}/dsaf001/main.do?rcpNo={report.get('rcp_no', '')}",
+            raw_values=(entry.rd_total_raw, entry.rd_capitalized_raw, entry.rd_expensed_raw, entry.rd_subsidy_raw),
+        )
+        facts.issues = _validate_facts(facts, anchor_total=anchor_total)
+
+        # 원문 자체가 어긋난 것으로 CPA가 확인한 건은 '원문이상'으로 분류(연도별 키).
+        anomaly_key = f"{facts.company}_{facts.year}"
+        if anomaly_key in KNOWN_SOURCE_ANOMALIES and facts.issues:
+            if all("등식 불일치" in issue for issue in facts.issues):
+                facts.source_anomaly = KNOWN_SOURCE_ANOMALIES[anomaly_key]
+                facts.issues = []
+        results.append(facts)
+
+    # LLM이 누락한 연도라도 override가 있으면 채운다(override는 자동추출과 독립 보장).
+    for key in MANUAL_OVERRIDES:
+        c, _, y = key.rpartition("_")
+        if c == company and y not in seen_years:
+            ov = _build_override_facts(company, y)
+            if ov:
+                print(f"  [override] {company} {y}: CPA 확정값 사용(LLM 누락 보완)")
+                results.append(ov)
+                seen_years.add(y)
+
+    results.sort(key=lambda f: f.year, reverse=True)  # 최신연도 먼저
+    return results
 
 
 def _fmt_won(value: int | None) -> str:
@@ -632,40 +855,44 @@ def save_to_collection(results: list[RDFacts]) -> None:
     print(f"[ok] 컬렉션 저장: {FACTS_COLLECTION} ({len(docs)}건)")
 
 
-def run_for_company(api_key: str, target: TargetCompany) -> RDFacts | None:
+def run_for_company(api_key: str, target: TargetCompany) -> list[RDFacts]:
     print(f"\n[진행] {target.company_name} 처리 시작")
 
-    # CPA 확정값이 등록된 특수 케이스는 fetch·LLM 없이 즉시 반환(크레딧 절감)
+    # CPA 확정값이 등록된 특수 케이스는 fetch·LLM 없이 즉시 반환(크레딧 절감).
+    # [주의] 수동 케이스는 표 구조가 특수해 자동추출이 실패한 건이라 다개년 미적용(2025만).
     manual = _build_manual_facts(target.company_name)
     if manual is not None:
-        print(f"  [manual] CPA 원문 확정값 사용 (fetch·LLM 스킵)")
-        return manual
+        print(f"  [manual] CPA 원문 확정값 사용 (fetch·LLM 스킵) — 다개년 미적용, 2025만")
+        return [manual]
 
     ref = _find_company_reference(api_key, target.company_name, target.stock_code, target.aliases)
     if not ref:
         print(f"[skip] {target.company_name}: corp_code 조회 실패")
-        return None
+        return []
 
     corp_code, _stock_code, _resolved = ref
     reports = _get_recent_reports(api_key, corp_code)
     if not reports:
         print(f"[skip] {target.company_name}: 사업보고서 없음")
-        return None
+        return []
 
-    report = reports[0]  # 최신 1건만 (PoC 범위)
+    # 최신 보고서 1건만 fetch — 그 안에 당기·전기·전전기가 병기돼 있어 다개년을 다 얻는다.
+    report = reports[0]
     print(f"  [info] 보고서: {report.get('report_nm', '')}")
 
     sections, _parent = _collect_sections_for_report(report["rcp_no"])
     if not sections:
         print(f"[skip] {target.company_name}: 섹션 수집 실패")
-        return None
+        return []
     print(f"  [info] 섹션 {len(sections)}개 수집 완료")
 
     try:
-        return extract_rd_facts(target.company_name, report, sections)
+        facts_list = extract_rd_facts(target.company_name, report, sections)
+        print(f"  [info] 추출 연도: {', '.join(f.year for f in facts_list) or '없음'}")
+        return facts_list
     except Exception as e:
         print(f"[fail] {target.company_name}: 추출 실패 — {e}")
-        return None
+        return []
 
 
 def main() -> None:
@@ -683,10 +910,13 @@ def main() -> None:
 
     results: list[RDFacts] = []
     for target in targets:
-        facts = run_for_company(dart_key, target)
-        if facts:
+        for facts in run_for_company(dart_key, target):
             results.append(facts)
             print_result(facts)
+
+    # 요약 가독성: 기업명 오름차순, 각 기업 안에서 연도 내림차순 (안정정렬 2회)
+    results.sort(key=lambda f: f.year, reverse=True)
+    results.sort(key=lambda f: f.company)
 
     # 표준 스키마 비교표 — "양식이 달라도 같은 축에서 비교되는가"가 이 PoC의 핵심 질문
     print("\n\n[요약] 표준 스키마 비교표")

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -63,6 +64,16 @@ BENCHMARK = [
         "q": "유한양행의 주요 신약 파이프라인과 기술이전(라이선스 아웃) 계약 현황을 정리하고, 이것이 향후 매출·수익 인식에 어떤 의미가 있는지 설명해주세요.",
         "rubric": "실제 파이프라인·계약 / 수익인식(1115호) 관점 해석 / 유한양행 DART 문서 검색됨",
     },
+    # 2026-07-24 추가 — 정형화 레이어(dart_facts) 고유 역량 측정용.
+    # Q1~Q5는 비정형 텍스트만으로도 풀 수 있어 정형 데이터의 기여를 분리하지 못한다.
+    # 32개사를 같은 축(자산화율)으로 줄 세우는 질의는 원본 청크 검색으로는 원리적으로
+    # 불가능하므로(상위 k개만 회수·단위 제각각), 정형 데이터의 유무가 정답을 가른다.
+    {
+        "id": "Q6",
+        "dim": "다기업 정량 랭킹·분포 (정형 데이터 고유)",
+        "q": "국내 제약·바이오 기업들의 연구개발비 자산화율(자산화 금액 ÷ 연구개발비 총액)을 비교해, 자산화율이 가장 높은 기업 3곳과 가장 낮은 기업 3곳을 각각 구체적인 자산화율·연구개발비 총액·자산화 금액과 함께 제시하고, 이런 차이가 나타나는 회계적 이유를 설명해주세요.",
+        "rubric": "상·하위 각 3곳이 dart_facts와 일치 / 자산화율·총액·자산화금액 수치 정확 / 음수 자산화율(개발비 순감소) 의미 해석 / 차이의 회계적 이유",
+    },
 ]
 
 
@@ -82,17 +93,27 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out_path = OUT_DIR / f"{stamp}_{label}.md"
 
+    # 음성통제: NO_FACTS=1 이면 정형 레이어를 꺼서 비교군(before)을 만든다.
+    # 정형 데이터를 껐을 때 Q6가 실패해야 "Q6가 실제로 정형화를 측정한다"가 증명된다.
+    # (꺼도 통과한다면 그 문항은 정형화를 측정하지 못하는 것이므로 문항 자체가 무효)
+    no_facts = os.getenv("NO_FACTS", "").strip().lower() not in ("", "0", "false")
+
     emb = OpenAIEmbeddings(model="text-embedding-3-small")
     print("리트리버 로딩...", flush=True)
     kifrs_r = get_kifrs_retriever(emb)
     kam_r = get_kam_retriever(emb)
     dart_r = get_dart_retriever(emb)
-    facts_r = get_facts_retriever(emb)  # 정형화된 연구개발비 레코드 (정량 질의 보강)
+    if no_facts:
+        facts_r = None
+        print("[음성통제] NO_FACTS=1 — 정형 레이어(dart_facts)를 끄고 실행합니다.")
+    else:
+        facts_r = get_facts_retriever(emb)  # 정형화된 연구개발비 레코드 (정량 질의 보강)
     llm = ChatOpenAI(model="gpt-4o", temperature=0)
 
     out = io.open(out_path, "w", encoding="utf-8")
     out.write(f"# 벤치마크 결과 — {label} ({stamp})\n\n")
     out.write(f"- 생성시각: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
+    out.write(f"- **정형 레이어(dart_facts): {'❌ OFF (음성통제)' if no_facts else '✅ ON'}**\n")
     out.write("- 채점 기준: 루브릭 충족도 ✅(충족)/⚠️(부분)/❌(미충족)\n\n")
     # 채점 요약 placeholder — 실행 후 Claude가 각 문항 점수·핵심 관찰·직전 회차 대비 변화를 채운다.
     out.write("## 📊 채점 요약 (Claude 작성)\n\n")
@@ -111,7 +132,9 @@ def main() -> None:
 
         # 정형 레코드를 컨텍스트 최상단(S1~)에 둔다. 짧고 검증된 정확한 수치이므로
         # LLM이 최우선 근거로 삼게 하여 정량 질의의 표 독해·환산 의존을 줄인다.
-        facts_t = trim(facts_docs, 6, 600)
+        # 정형 레코드는 짧고(600자 상한) 검증된 값이라 전량을 넣어도 부담이 작다.
+        # 6건으로 자르면 32개사 랭킹 질의(Q6)에서 부분집합만 보고 순위를 매기게 된다.
+        facts_t = trim(facts_docs, 40, 600)
         kifrs_t = trim(kifrs_docs, 4, 2000)
         dart_t = trim(dart_docs, 15, 3500)
         kam_t = trim(kam_docs, 3, 1500)
